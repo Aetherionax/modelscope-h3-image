@@ -1,0 +1,11 @@
+# Token entered through the Skill lives only in this local file
+.env
+.env.*
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+Thumbs.db
