@@ -94,7 +94,7 @@ python3 -m unittest discover -s tests -v
 输出覆盖策略、超时后 `wait` 单次提交、`--prompt-file`、坏 API base / 间隔校验、无 Token 无弹窗失败、
 四种格式尺寸解析、Token 优先级与 0600 权限、`auth status --check`、意外异常仍返回 JSON。
 
-CI（`.github/workflows/tests.yml`）在 Ubuntu / macOS / Windows + Python 3.9 / 3.12 上运行同一套测试。
+本项目不配置 CI/CD；请本地运行以上测试（不需要联网，也不需要 Token）。
 
 ## 目录
 
@@ -105,7 +105,6 @@ scripts/ms_image.py            CLI（标准库）
 references/credentials.md      Token 来源、窗口输入与清理
 references/errors.md           错误码与处理
 tests/test_ms_image.py         离线测试
-.github/workflows/tests.yml    CI
 CHANGELOG.md                   版本变化
 LICENSE                        MIT
 ```

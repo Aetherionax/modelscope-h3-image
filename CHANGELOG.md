@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — 2026-12-27
+
+- 移除 GitHub Actions CI（删除 `.github/workflows/tests.yml`）；本项目不配置 CI/CD。
+  离线测试 `python3 -m unittest discover -s tests -v` 保留，可在本地运行。
+
 ## 0.7.1 — 2026-12-27
 
 真实 API 调用发现并修复的问题。
@@ -44,9 +49,8 @@
 
 ### Added
 - `--prompt-file PATH`（UTF-8，与 `--prompt` 二选一），适合长提示与 Windows 命令行长度限制。
-- `auth status --check`：未配置时 `AUTH_MISSING` 退出码 3，方便 CI/脚本前置检查。
+- `auth status --check`：未配置时 `AUTH_MISSING` 退出码 3，方便脚本/自动化前置检查。
 - 离线测试 `tests/test_ms_image.py`（16 条，mock 本地 API，覆盖成功/失败/恢复/凭据/JSON 兜底）。
-- CI（`.github/workflows/tests.yml`）：Ubuntu / macOS / Windows × Python 3.9 / 3.12。
 - `POSITIONING.md`（北极星、五条原则、非目标）、`CHANGELOG.md`、`CONTRIBUTING.md`、`README_EN.md`、MIT `LICENSE`。
 - SKILL 增加「生成后验收（必须）」：Agent 必须打开图片核对后再报告；文档明确不适用范围。
 

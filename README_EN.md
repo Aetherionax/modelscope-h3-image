@@ -47,8 +47,8 @@ Details: [references/errors.md](references/errors.md) · [references/credentials
 python3 -m unittest discover -s tests -v
 ```
 
-All tests are offline (loopback mock API; no ModelScope calls, no credits consumed). CI runs them on
-Ubuntu/macOS/Windows with Python 3.9 and 3.12.
+All tests are offline (loopback mock API; no ModelScope calls, no credits consumed). Run them locally;
+this repository does not configure CI/CD.
 
 Not for: multiple references, masks/inpainting, batch queues, video, local inference, exact typography or
 licensing clearance. API availability, pricing and quotas belong to ModelScope.
