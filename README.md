@@ -2,7 +2,7 @@
 
 供 Agent 使用的 ModelScope 图片生成 Skill：调用托管的 `MiniMax/MiniMax-H3-Image`，支持文生图和单张本地参考图编辑。
 
-版本 `0.7.0` · 支持 macOS、Linux、Windows · Python 3.9+ · 仅依赖标准库。
+版本 `0.7.1` · 支持 macOS、Linux、Windows · Python 3.9+ · 仅依赖标准库。
 
 **北极星：一次提交、结果可验证、失败可恢复——绝不让一次失败变成两次扣费。**
 定位、五条原则与非目标见 [POSITIONING.md](POSITIONING.md)。
@@ -29,7 +29,7 @@ python3 scripts/ms_image.py generate \
 ```
 
 - 长提示词可以用 `--prompt-file prompt.txt`（UTF-8），与 `--prompt` 二选一。
-- 参考图编辑用 `edit --reference 原图.png --prompt "Edit <Picture 1>. …"`；只支持一张，PNG/JPEG/WebP/GIF，≤ 5 MiB。
+- 参考图编辑用 `edit --reference 原图.png --prompt "Edit <Picture 1>. …"`；只支持一张，PNG/JPEG/WebP/GIF，≤ 5 MiB。省略 `--size` 时默认采用参考图宽高（64–2048 内）；编辑不是局部重绘，构图/背景细节可能变化。
 - 超时或断线后**不要重跑 generate**：用 `--no-wait` 或错误里的 `task_id` 执行 `wait --task-id ... --out ...`。
 - Windows 把 `python3` 换成 `py -3` 或 `python`。完整参数见 [SKILL.md](SKILL.md)。
 

@@ -1,7 +1,7 @@
 # modelscope-h3-image
 
 An Agent Skill for ModelScope-hosted `MiniMax/MiniMax-H3-Image`: text-to-image and single-reference editing.
-Version 0.7.0 · macOS / Linux / Windows · Python 3.9+ · standard library only.
+Version 0.7.1 · macOS / Linux / Windows · Python 3.9+ · standard library only.
 
 **North star:** one submission per call, verified results, recoverable failures — never turn one failure into two charges.
 See [POSITIONING.md](POSITIONING.md) (Chinese) for principles, non-goals and admission test.
@@ -19,7 +19,12 @@ python3 scripts/ms_image.py generate \
   --size 1536x1024 --seed 42 --out ./cat.png
 # long prompts: --prompt-file prompt.txt (UTF-8, mutually exclusive with --prompt)
 # resume without re-submitting: wait --task-id "<id>" --out /absolute/path/out.png
+# edit: python3 scripts/ms_image.py edit --reference source.png --prompt "Edit <Picture 1>. ..." --out edited.png
 ```
+
+For `edit`, omitting `--size` now defaults the request size to the reference image dimensions (when within
+64–2048 px). The real API otherwise falls back to 760x1280 even for a square reference. Editing is not
+mask/inpainting: composition and background details can drift, so inspect the result before reporting.
 
 After generation, the Agent **must inspect the saved image** (read it with an available image viewer tool),
 check subject/edits/kept attributes, and report absolute path, format, dimensions and sha256 before saying it

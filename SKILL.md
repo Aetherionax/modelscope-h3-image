@@ -2,7 +2,7 @@
 name: modelscope-h3-image
 description: 通过魔搭 ModelScope API-Inference 调用 MiniMax-H3-Image 文生图，或用一张本地参考图编辑图片。用户要求用魔搭/ModelScope、MiniMax H3 生成图片，或按原图加删改元素时使用。
 metadata:
-  version: "0.7.0"
+  version: "0.7.1"
   license: MIT
 ---
 
@@ -36,7 +36,7 @@ python3 <skill>/scripts/ms_image.py generate \
 
 - `--prompt` / `--prompt-file PATH`：必填，二选一。写清主体、场景、光线和风格；长提示用 `--prompt-file`（UTF-8 文本）。
 - `--out`：输出文件；除 `--no-wait` 外必填。默认不覆盖，确认后才加 `--overwrite`。
-- `--size WIDTHxHEIGHT`：可选，已验证 `1024x1024`、`1536x1024`、`2048x1536`；省略时默认返回 760×1280 竖图。代码接受每边 64–2048 的整数，但其他尺寸可能被服务端拒绝。
+- `--size WIDTHxHEIGHT`：可选，已验证 `1024x1024`、`1536x1024`、`2048x1536`；`generate` 省略时默认返回 760×1280 竖图。代码接受每边 64–2048 的整数，但其他尺寸可能被服务端拒绝。
 - `--seed`：可选，整数。相同提示词、尺寸、seed 与模型版本下有助于复现；不保证跨模型版本逐像素相同。
 - `--timeout`：可选，等待秒数，默认 600。
 
@@ -51,7 +51,8 @@ python3 <skill>/scripts/ms_image.py edit \
 
 - `--reference`：必填，只支持一张本地图片（PNG、JPEG、WebP 或 GIF，最大 5 MiB）。
 - 提示词用 `<Picture 1>` 指代原图，并说明要改什么、保留什么。
-- 已验证单张本地图片编辑，输出原图尺寸的 PNG。
+- **尺寸**：`edit` 省略 `--size` 时会把请求尺寸设为参考图的宽高（参考图每边须在 64–2048 内；否则用服务默认并提示）。真实调用验证：不显式设置尺寸时服务会返回默认的 760×1280，所以务必让默认值生效或自己传 `--size`。
+- 编辑不是局部重绘（不是 mask/inpaint）：构图、背景细节可能与原图不同，不保证逐像素保留。以实际下载的 JSON 尺寸为准，并按下面「生成后验收」检查保留项。
 
 ## 长任务与重试
 

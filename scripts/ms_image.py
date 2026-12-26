@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SKILL_VERSION = "0.7.0"
+SKILL_VERSION = "0.7.1"
 SCHEMA_VERSION = 1
 MODEL_ID = "MiniMax/MiniMax-H3-Image"
 DEFAULT_API_BASE = "https://api-inference.modelscope.cn/"
@@ -1122,7 +1122,23 @@ def build_payload(args: argparse.Namespace, operation: str) -> dict[str, Any]:
             raise SkillError(
                 "INVALID_ARGUMENT", "edit 只支持一张 --reference。", exit_code=2
             )
+        reference = Path(args.reference[0]).expanduser()
         payload["image_url"] = [encode_reference(args.reference[0])]
+        if args.size is None:
+            # Real API testing showed omitted size falls back to 760x1280 even when the
+            # reference is square. Default edit to the reference canvas when it fits.
+            ref_info = image_info(reference.read_bytes())
+            width, height = ref_info.get("width"), ref_info.get("height")
+            if (
+                isinstance(width, int)
+                and isinstance(height, int)
+                and SIZE_MIN <= width <= SIZE_MAX
+                and SIZE_MIN <= height <= SIZE_MAX
+            ):
+                payload["size"] = f"{width}x{height}"
+                log(f"未指定 --size，使用参考图尺寸 {width}x{height}（{ref_info['format']}）")
+            else:
+                log("未指定 --size，且参考图尺寸未知或超出 64–2048；将使用服务默认尺寸。")
     return payload
 
 

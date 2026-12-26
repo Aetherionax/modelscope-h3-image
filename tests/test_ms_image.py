@@ -6,6 +6,7 @@ import the module directly.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -13,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/ms_image.py"
 TOKEN_ENV = ("MODELSCOPE_API_TOKEN", "MODELSCOPE_API_KEY", "MODELSCOPE_TOKEN")
+
+# Subprocess tests run a copy of the script in a throwaway skill root. That keeps them
+# hermetic even when the developer's real <skill>/.env exists for live testing.
+_TEST_SKILL = Path(tempfile.mkdtemp(prefix="ms-image-test-skill-"))
+(_TEST_SKILL / "scripts").mkdir(parents=True)
+RUN_SCRIPT = _TEST_SKILL / "scripts/ms_image.py"
+shutil.copy2(SCRIPT, RUN_SCRIPT)
+atexit.register(shutil.rmtree, _TEST_SKILL, True)
 
 # Tiny real images generated with Pillow: 3x2 pixels, same dimensions in 4 formats.
 PNG = base64.b64decode(
@@ -160,7 +170,7 @@ class CliFlowTests(unittest.TestCase):
         return env
 
     def run_cli(self, *args, env=None, timeout=30):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env=env or self.env(),
+        return subprocess.run([sys.executable, str(RUN_SCRIPT), *args], env=env or self.env(),
                               capture_output=True, text=True, encoding="utf-8", timeout=timeout)
 
     def json_of(self, r):
@@ -299,6 +309,28 @@ class CliFlowTests(unittest.TestCase):
         r3 = self.run_cli("generate", "--out", str(self.tmp / "none.png"))
         self.assertEqual(r3.returncode, 2)
         self.assertEqual(self.json_of(r3)["error"]["code"], "INVALID_ARGUMENT")
+
+    def test_edit_defaults_to_reference_size_and_explicit_size_overrides(self):
+        # Header dimensions are all the client needs; the mock server does not decode it.
+        header = bytearray(PNG)
+        header[16:20] = (128).to_bytes(4, "big")
+        header[20:24] = (96).to_bytes(4, "big")
+        ref = self.tmp / "ref.png"
+        ref.write_bytes(bytes(header))
+        out = self.tmp / "edited.png"
+        common = ["edit", "--prompt", "Edit <Picture 1>. Keep everything else.",
+                  "--reference", str(ref), "--interval", "0.2", "--timeout", "10"]
+        r = self.run_cli(*common, "--out", str(out))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        body = self.api.posts()[0]["json"]
+        self.assertEqual(body["size"], "128x96")
+        self.assertTrue(body["image_url"][0].startswith("data:image/png;base64,"))
+        self.assertEqual(self.json_of(r)["operation"], "edit")
+
+        out2 = self.tmp / "edited-512.png"
+        r2 = self.run_cli(*common, "--size", "512x512", "--out", str(out2))
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        self.assertEqual(self.api.posts()[1]["json"]["size"], "512x512")
 
     def test_bad_api_base_and_interval_are_json_errors_without_network(self):
         base = self.env(MODELSCOPE_API_BASE="http://example.com/")
