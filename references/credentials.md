@@ -7,6 +7,8 @@ Token 只来自两个位置，按顺序取第一个：
 
 不会读取或写入 `~/.config`、Application Support、系统钥匙串或其他目录。宿主、CI 可只使用环境变量。
 
+`auth status` 只检查是否配置，不验证 Token 是否有效（不发起网络请求）。`auth status --check` 在未配置时退出码 3，便于脚本/CI 做前置检查；`ok:true, configured:false` 仍然表示“这条查询命令跑成功了”。
+
 ## 自动输入
 
 `generate`、`edit`、`wait` 缺少 Token 时：
@@ -26,6 +28,12 @@ MODELSCOPE_API_TOKEN=...
 
 ## 卸载与禁用弹窗
 
-删除整个 Skill 目录即可同时删除脚本、文档和 `.env`。没有额外状态文件；窗口运行时的临时启动器会自动清理。
+删除整个 Skill 目录即可同时删除脚本、文档和 `.env`。除 `.env` 外没有持久状态文件。
+
+登录窗口会在系统临时目录创建一次性的启动脚本/状态文件（形如 `ms-image-login-*`）：macOS 窗口正常结束后会清理；若等待 300 秒仍无结果，会**保留**该临时启动器以便用户继续完成输入（不含 Token）。Linux 还在等结果时同样会保留，直到结果写入或由下次清理。它们是系统临时文件，不是持久凭据；Token 仍只写入 `.env`。
 
 无桌面、CI 环境或 `MODELSCOPE_IMAGE_NO_PROMPT=1` 时不弹窗，返回 `AUTH_MISSING`。窗口默认等待 300 秒。
+
+## 高级：API 根地址
+
+`MODELSCOPE_API_BASE` 只用于测试 / 企业网关，默认 `https://api-inference.modelscope.cn/`。脚本拒绝非 HTTPS，除非目标是 `127.0.0.1` / `localhost` / `::1`（本地测试）；非法值返回 `INVALID_API_BASE`（退出码 2），不会发出任何请求或提示输入 Token。**不要把它指向不受信任的地址**：请求会带 `Authorization: Bearer <token>`。

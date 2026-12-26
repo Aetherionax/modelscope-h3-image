@@ -23,17 +23,22 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-SKILL_VERSION = "0.6.0"
+SKILL_VERSION = "0.7.0"
+SCHEMA_VERSION = 1
 MODEL_ID = "MiniMax/MiniMax-H3-Image"
 DEFAULT_API_BASE = "https://api-inference.modelscope.cn/"
 DEFAULT_INTERVAL = 5.0
+MIN_INTERVAL = 0.2
 DEFAULT_TIMEOUT = 600.0
+MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
 API_BASE_ENV = "MODELSCOPE_API_BASE"
 NO_PROMPT_ENV = "MODELSCOPE_IMAGE_NO_PROMPT"
 ENV_TOKEN_NAMES = ("MODELSCOPE_API_TOKEN", "MODELSCOPE_API_KEY", "MODELSCOPE_TOKEN")
@@ -45,7 +50,8 @@ SIZE_MAX = 2048
 SEED_MAX = 2**31 - 1
 MAX_REFERENCE_BYTES = 5 * 1024 * 1024
 MAX_RESPONSE_CHARS = 2000
-TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+TRANSIENT_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+TERMINAL_FAILURE_STATUSES = {"FAILED", "CANCELED", "CANCELLED", "EXPIRED", "ABORTED", "TIMED_OUT"}
 POLL_RETRY_DELAYS = (1.0, 2.0, 4.0)
 DOWNLOAD_RETRY_DELAYS = (1.0, 2.0)
 TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
@@ -95,6 +101,7 @@ def log(message: str) -> None:
 
 
 def output_json(value: dict[str, Any]) -> None:
+    value.setdefault("schema_version", SCHEMA_VERSION)
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
@@ -108,6 +115,19 @@ def configure_stdio() -> None:
 
 def redact(text: str, token: str) -> str:
     return text.replace(token, "***REDACTED***") if token else text
+
+
+def redact_known_secrets(text: str) -> str:
+    """Best-effort redaction for unexpected exception messages."""
+    candidates = [os.environ.get(name, "").strip() for name in ENV_TOKEN_NAMES]
+    with contextlib.suppress(OSError, UnicodeError):
+        stored = read_local_token()
+        if stored:
+            candidates.append(stored)
+    for value in candidates:
+        if value:
+            text = redact(text, value)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +497,15 @@ def acquire_token() -> str:
 
 def handle_auth(args: argparse.Namespace) -> int:
     if args.auth_command == "status":
-        output_json({"ok": True, **token_info()})
+        info = token_info()
+        if getattr(args, "check", False) and not info.get("configured"):
+            raise SkillError(
+                "AUTH_MISSING",
+                "未配置 ModelScope Token。",
+                hint="运行 `auth set`，或由宿主设置 MODELSCOPE_API_TOKEN。",
+                exit_code=3,
+            )
+        output_json({"ok": True, **info})
         return 0
     if args.auth_command == "set":
         output_json({"ok": True, **prompt_and_save()})
@@ -516,7 +544,26 @@ def handle_auth(args: argparse.Namespace) -> int:
 
 
 def api_base() -> str:
-    return os.environ.get(API_BASE_ENV, DEFAULT_API_BASE).rstrip("/") + "/"
+    raw = os.environ.get(API_BASE_ENV, DEFAULT_API_BASE).strip() or DEFAULT_API_BASE
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    local_http = scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
+    if scheme != "https" and not local_http:
+        raise SkillError(
+            "INVALID_API_BASE",
+            f"{API_BASE_ENV} 只允许 https（本机回环 http 仅用于测试）。",
+            exit_code=2,
+            hint="不要通过明文 HTTP 发送 Token；测试请使用 127.0.0.1 / localhost。",
+        )
+    if not parsed.netloc or parsed.query or parsed.fragment:
+        raise SkillError(
+            "INVALID_API_BASE",
+            f"{API_BASE_ENV} 不是有效的 API 根地址。",
+            exit_code=2,
+            hint="形如 https://api-inference.modelscope.cn/，不要带查询串或片段。",
+        )
+    return raw.rstrip("/") + "/"
 
 
 def classify_http_error(status: int) -> tuple[str, int]:
@@ -570,9 +617,9 @@ def request_json(
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+            raw = response.read(MAX_API_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raw_error = exc.read()
+        raw_error = exc.read(64 * 1024)
         code, exit_code = classify_http_error(exc.code)
         hint = (
             "检查 Token、账号绑定和实名认证状态。"
@@ -614,6 +661,12 @@ def request_json(
             exit_code=5,
             retryable=True,
         ) from None
+    if len(raw) > MAX_API_RESPONSE_BYTES:
+        raise SkillError(
+            "INVALID_RESPONSE",
+            f"API 响应超过 {MAX_API_RESPONSE_BYTES} 字节上限: {method} {path}",
+            exit_code=5,
+        )
     try:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -640,7 +693,15 @@ def submit_task(token: str, payload: dict[str, Any]) -> str:
     task_id = result.get("task_id") or result.get("TaskId")
     if not task_id:
         raise SkillError("INVALID_RESPONSE", "提交响应缺少 task_id。", exit_code=5)
-    return str(task_id)
+    task_id = str(task_id)
+    # 提交成功后立刻把凭证写到 stderr：即使进程马上被杀，也能用 wait 续查。
+    log(f"task_id={task_id}（可用 wait --task-id 续查）")
+    return task_id
+
+
+def task_status_of(data: dict[str, Any]) -> str:
+    raw = data.get("task_status") or data.get("TaskStatus") or "UNKNOWN"
+    return str(raw).strip().upper() or "UNKNOWN"
 
 
 def await_image(token: str, task_id: str, interval: float, timeout: float) -> str:
@@ -666,7 +727,7 @@ def await_image(token: str, task_id: str, interval: float, timeout: float) -> st
             log(f"轮询暂时失败，{delay:g} 秒后重试")
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             continue
-        status = str(data.get("task_status") or "UNKNOWN")
+        status = task_status_of(data)
         if status != last_status:
             log(f"任务 {task_id}: {status}")
             last_status = status
@@ -684,15 +745,16 @@ def await_image(token: str, task_id: str, interval: float, timeout: float) -> st
                     details={"task_id": task_id},
                 )
             return images[0]
-        if status == "FAILED":
+        if status in TERMINAL_FAILURE_STATUSES:
             detail = redact(json.dumps(data, ensure_ascii=False), token)[
                 :MAX_RESPONSE_CHARS
             ]
             raise SkillError(
                 "TASK_FAILED",
-                "模型生成失败。",
+                f"模型任务未成功（{status}）。",
                 exit_code=6,
-                details={"task_id": task_id, "response": detail},
+                hint="向用户报告任务状态；不要悄悄重新生成或重复提交。",
+                details={"task_id": task_id, "task_status": status, "response": detail},
             )
         now = time.monotonic()
         if now >= deadline:
@@ -752,7 +814,7 @@ def fetch_image(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
-            raw = response.read()
+            raw = response.read(MAX_IMAGE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise SkillError(
             "DOWNLOAD_FAILED",
@@ -767,6 +829,14 @@ def fetch_image(url: str) -> bytes:
     if not raw:
         raise SkillError(
             "DOWNLOAD_FAILED", "下载到的图片为空。", exit_code=5, retryable=True
+        )
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise SkillError(
+            "DOWNLOAD_FAILED",
+            f"下载的图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)} MiB 上限，已拒绝保存。",
+            exit_code=5,
+            retryable=False,
+            hint="用 wait --task-id 重新获取时仍会超限；请联系服务方或换更小尺寸。",
         )
     return raw
 
@@ -784,6 +854,59 @@ def download_image(url: str) -> bytes:
     raise AssertionError("unreachable")
 
 
+_SOF_MARKERS = {
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF
+}
+
+
+def _jpeg_dimensions(raw: bytes) -> tuple[int | None, int | None]:
+    """Read width/height from the first SOF segment (stdlib only)."""
+    i, n = 2, len(raw)
+    while i + 3 < n:
+        if raw[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and raw[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = raw[i]
+        i += 1
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in (0xD9, 0xDA) or i + 2 > n:
+            break
+        seg_len = int.from_bytes(raw[i : i + 2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in _SOF_MARKERS and seg_len >= 7:
+            height = int.from_bytes(raw[i + 3 : i + 5], "big")
+            width = int.from_bytes(raw[i + 5 : i + 7], "big")
+            if width > 0 and height > 0:
+                return width, height
+        i += seg_len
+    return None, None
+
+
+def _webp_dimensions(raw: bytes) -> tuple[int | None, int | None]:
+    """Read canvas dimensions from VP8 / VP8L / VP8X chunks (stdlib only)."""
+    if len(raw) < 25:
+        return None, None
+    fourcc, data = raw[12:16], raw[20:]
+    if fourcc == b"VP8 " and len(data) >= 10 and data[3:6] == b"\x9d\x01\x2a":
+        width = int.from_bytes(data[6:8], "little") & 0x3FFF
+        height = int.from_bytes(data[8:10], "little") & 0x3FFF
+        return (width or None), (height or None)
+    if fourcc == b"VP8L" and len(data) >= 5 and data[0] == 0x2F:
+        bits = int.from_bytes(data[1:5], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if fourcc == b"VP8X" and len(data) >= 10:
+        width = int.from_bytes(data[4:7], "little") + 1
+        height = int.from_bytes(data[7:10], "little") + 1
+        return width, height
+    return None, None
+
+
 def image_info(raw: bytes) -> dict[str, Any]:
     if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 24:
         return {
@@ -792,9 +915,11 @@ def image_info(raw: bytes) -> dict[str, Any]:
             "height": int.from_bytes(raw[20:24], "big"),
         }
     if raw.startswith(b"\xff\xd8\xff"):
-        return {"format": "jpeg", "width": None, "height": None}
+        width, height = _jpeg_dimensions(raw)
+        return {"format": "jpeg", "width": width, "height": height}
     if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return {"format": "webp", "width": None, "height": None}
+        width, height = _webp_dimensions(raw)
+        return {"format": "webp", "width": width, "height": height}
     if raw[:6] in (b"GIF87a", b"GIF89a") and len(raw) >= 10:
         return {
             "format": "gif",
@@ -818,7 +943,28 @@ def check_output_path(path: Path, overwrite: bool) -> None:
         )
 
 
+_FORMAT_SUFFIXES = {
+    "png": {".png"},
+    "jpeg": {".jpg", ".jpeg"},
+    "webp": {".webp"},
+    "gif": {".gif"},
+}
+
+
 def save_image(raw: bytes, path: Path, overwrite: bool) -> dict[str, Any]:
+    info = image_info(raw)
+    if info["format"] == "unknown":
+        raise SkillError(
+            "INVALID_RESPONSE",
+            "下载内容不是可识别的图片（PNG / JPEG / WebP / GIF），已拒绝保存。",
+            exit_code=5,
+            hint="任务可能已完成并计费；先检查服务方状态或 CDN 返回，不要盲目重新生成。",
+        )
+    suffix = path.suffix.lower()
+    known_suffixes = set().union(*_FORMAT_SUFFIXES.values())
+    mismatch = suffix in known_suffixes and suffix not in _FORMAT_SUFFIXES.get(info["format"], set())
+    if mismatch:
+        log(f"警告: 返回格式为 {info['format']}，与 --out 后缀 {suffix} 不一致；文件按实际字节内容保存。")
     check_output_path(path, overwrite)
     temporary = ""
     try:
@@ -846,9 +992,10 @@ def save_image(raw: bytes, path: Path, overwrite: bool) -> dict[str, Any]:
                 os.unlink(temporary)
     return {
         "path": str(path.resolve()),
-        **image_info(raw),
+        **info,
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
+        **({"extension_mismatch": True} if mismatch else {}),
     }
 
 
@@ -858,7 +1005,12 @@ def save_image(raw: bytes, path: Path, overwrite: bool) -> dict[str, Any]:
 
 
 def add_request_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--prompt", required=True, help="生成或编辑指令")
+    parser.add_argument("--prompt", help="生成或编辑指令（与 --prompt-file 二选一）")
+    parser.add_argument(
+        "--prompt-file",
+        metavar="PATH",
+        help="从 UTF-8 文本文件读取提示词（适合长提示；与 --prompt 二选一）",
+    )
     parser.add_argument(
         "--size", help="输出尺寸 WIDTHxHEIGHT，64–2048；省略为服务默认竖图"
     )
@@ -885,7 +1037,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     auth = commands.add_parser("auth", help="查看、保存或删除 ModelScope Token")
     actions = auth.add_subparsers(dest="auth_command", required=True, metavar="ACTION")
-    actions.add_parser("status", help="查看 Token 是否已配置（不显示 Token）")
+    status_action = actions.add_parser("status", help="查看 Token 是否已配置（不显示 Token）")
+    status_action.add_argument(
+        "--check", action="store_true", help="未配置时以退出码 3 失败（供脚本/CI 前置检查）"
+    )
     actions.add_parser("set", help="隐藏输入并保存到 Skill 目录内的 .env")
     actions.add_parser("clear", help="删除已保存的凭据（不改环境变量）")
 
@@ -915,9 +1070,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_payload(args: argparse.Namespace, operation: str) -> dict[str, Any]:
-    if not args.prompt.strip():
-        raise SkillError("INVALID_ARGUMENT", "--prompt 不能为空。", exit_code=2)
-    payload: dict[str, Any] = {"model": MODEL_ID, "prompt": args.prompt}
+    prompt = getattr(args, "prompt", None)
+    prompt_file = getattr(args, "prompt_file", None)
+    if prompt is not None and prompt_file is not None:
+        raise SkillError(
+            "INVALID_ARGUMENT", "--prompt 与 --prompt-file 只能用一个。", exit_code=2
+        )
+    if prompt_file is not None:
+        try:
+            prompt = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise SkillError(
+                "INVALID_ARGUMENT",
+                f"无法读取 --prompt-file: {prompt_file} ({type(exc).__name__})",
+                exit_code=2,
+                hint="确认文件存在且是 UTF-8 文本。",
+            ) from None
+        if prompt.startswith("\ufeff"):
+            prompt = prompt[1:]
+    if prompt is None:
+        raise SkillError(
+            "INVALID_ARGUMENT", "必须提供 --prompt 或 --prompt-file。", exit_code=2
+        )
+    if not prompt.strip():
+        raise SkillError("INVALID_ARGUMENT", "提示词不能为空。", exit_code=2)
+    payload: dict[str, Any] = {"model": MODEL_ID, "prompt": prompt}
     if args.size is not None:
         match = re.fullmatch(r"([1-9][0-9]{0,5})x([1-9][0-9]{0,5})", args.size)
         if not match:
@@ -950,14 +1127,15 @@ def build_payload(args: argparse.Namespace, operation: str) -> dict[str, Any]:
 
 
 def check_wait_options(interval: float, timeout: float) -> None:
-    if not (
-        math.isfinite(interval)
-        and interval > 0
-        and math.isfinite(timeout)
-        and timeout > 0
-    ):
+    if not math.isfinite(interval) or interval < MIN_INTERVAL:
         raise SkillError(
-            "INVALID_ARGUMENT", "--interval 和 --timeout 须为正数。", exit_code=2
+            "INVALID_ARGUMENT",
+            f"--interval 须是不小于 {MIN_INTERVAL:g} 秒的有限数。",
+            exit_code=2,
+        )
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise SkillError(
+            "INVALID_ARGUMENT", "--timeout 须为正数且有限。", exit_code=2
         )
 
 
@@ -978,20 +1156,34 @@ def handle_request(args: argparse.Namespace, operation: str) -> int:
     if destination is not None:
         check_output_path(destination, args.overwrite)
     payload = build_payload(args, operation)
+    api_base()  # fail fast on unsafe/invalid configuration before asking for a Token
+    prompt_sha256 = hashlib.sha256(payload["prompt"].encode("utf-8")).hexdigest()
     token = acquire_token()
     task_id = submit_task(token, payload)
     if args.no_wait:
-        output_json({"ok": True, "task_id": task_id, "status": "SUBMITTED"})
+        output_json(
+            {
+                "ok": True,
+                "operation": operation,
+                "task_id": task_id,
+                "status": "SUBMITTED",
+                "model": MODEL_ID,
+                "prompt_sha256": prompt_sha256,
+            }
+        )
         return 0
     assert destination is not None
     url = await_image(token, task_id, args.interval, args.timeout)
-    image = save_image(download_image(url), destination, args.overwrite)
+    raw_image = download_image(url)
+    image = save_image(raw_image, destination, args.overwrite)
     output_json(
         {
             "ok": True,
             "operation": operation,
             "task_id": task_id,
             "status": "SUCCEED",
+            "model": MODEL_ID,
+            "prompt_sha256": prompt_sha256,
             "image": image,
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
@@ -1004,15 +1196,18 @@ def handle_wait(args: argparse.Namespace) -> int:
     check_wait_options(args.interval, args.timeout)
     destination = output_path(args.out)
     check_output_path(destination, args.overwrite)
+    api_base()
     token = acquire_token()
     url = await_image(token, args.task_id, args.interval, args.timeout)
-    image = save_image(download_image(url), destination, args.overwrite)
+    raw_image = download_image(url)
+    image = save_image(raw_image, destination, args.overwrite)
     output_json(
         {
             "ok": True,
             "operation": "wait",
             "task_id": args.task_id,
             "status": "SUCCEED",
+            "model": MODEL_ID,
             "image": image,
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
@@ -1056,6 +1251,22 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 130
+    except Exception as exc:  # noqa: BLE001 - stdout contract: always one JSON object
+        if _env_enabled("MODELSCOPE_IMAGE_DEBUG"):
+            print(redact_known_secrets(traceback.format_exc()), file=sys.stderr, end="")
+        message = redact_known_secrets(f"{type(exc).__name__}: {exc}")[:600]
+        output_json(
+            {
+                "ok": False,
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": message,
+                    "retryable": False,
+                    "hint": "这是未预期的内部错误。保留错误信息反馈；若已提交任务，先核对任务状态，不要立即重新提交。",
+                },
+            }
+        )
+        return 1
 
 
 if __name__ == "__main__":
